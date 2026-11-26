@@ -1,3 +1,4 @@
+
 #include <ESP8266WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -39,25 +40,52 @@ const char* MQTT_PASSWORD = "";
 #define DHT_TYPE DHT11
 
 // CD4051 MULTIPLEXER
-#define MUX_S0 D1  // GPIO5
-#define MUX_S1 D2  // GPIO4
-#define MUX_S2 D5  // GPIO14
+#define MUX_S0 D1
+#define MUX_S1 D2
+#define MUX_S2 D5
 
 #define MUX_SIG A0
 
 // CD4051 CHANNELS
-#define CHANNEL_MQ2    0
-#define CHANNEL_FLAME  1
-#define CHANNEL_SOIL   2
+#define CHANNEL_MQ2       0
+#define CHANNEL_FLAME     1
+#define CHANNEL_SOIL      2
+#define CHANNEL_BATTERY   3
+
+// BATTERY VOLTAGE CONFIGURATION
+
+const float ADC_REFERENCE = 3.163;
+const float ADC_MAX = 1023.0;
+
+const float BATTERY_R1 = 22000.0;
+const float BATTERY_R2 = 22000.0;
+
+const int ADC_OFFSET = 15;
+
+// Estimated Li-ion 18650 voltage-to-percentage mapping
+
+const float batteryLevels[][2] = {
+    {3.00,   0},
+    {3.30,  10},
+    {3.50,  20},
+    {3.60,  30},
+    {3.65,  40},
+    {3.70,  50},
+    {3.75,  60},
+    {3.80,  70},
+    {3.90,  80},
+    {4.00,  90},
+    {4.20, 100}
+};
+
+const int batteryLevelCount =
+    sizeof(batteryLevels) / sizeof(batteryLevels[0]);
 
 // ACTUATORS
 #define RELAY_PIN D7
 #define BUZZER_PIN D6
 
 // FLAME DETECTION POLARITY
-// true  = lower ADC value means flame detected
-// false = higher ADC value means flame detected
-
 #define FLAME_ACTIVE_BELOW true
 
 // RELAY CONFIGURATION
@@ -78,8 +106,11 @@ const char* MQTT_PASSWORD = "";
 // ==================================================
 
 #define SENSOR_INTERVAL 2000UL
-#define ENVIRONMENT_INTERVAL 900000UL
+#define ENVIRONMENT_INTERVAL 300000UL
 #define FIRE_INTERVAL 5000UL
+#define DEVICE_INTERVAL 300000UL
+
+#define FIRMWARE_VERSION "1.3.0"
 
 #define RECONNECT_INTERVAL 3000UL
 #define SMOKE_BUZZER_INTERVAL 300UL
@@ -106,6 +137,9 @@ String environmentTopic =
 String fireTopic =
     baseTopic + "/telemetry/fire";
 
+String deviceTopic =
+    baseTopic + "/telemetry/device";
+
 String eventTopic =
     baseTopic + "/event";
 
@@ -126,6 +160,9 @@ int mq2Value = 0;
 int flameValue = 0;
 int soilValue = 0;
 
+float batteryVoltage = 0.0;
+int batteryPercentage = 0;
+
 bool flameDetected = false;
 bool smokeDetected = false;
 
@@ -134,14 +171,9 @@ bool smokeDetected = false;
 // ==================================================
 
 bool pumpState = false;
-
-// Logical buzzer alarm state for MQTT
 bool buzzerState = false;
-
-// Physical buzzer output state
 bool buzzerOutputState = false;
 
-// Automatic pump control
 bool automaticPumpActive = false;
 
 unsigned long pumpStartTime = 0;
@@ -154,6 +186,7 @@ unsigned long pumpDuration = 0;
 unsigned long lastSensorRead = 0;
 unsigned long lastEnvironmentPublish = 0;
 unsigned long lastFirePublish = 0;
+unsigned long lastDevicePublish = 0;
 unsigned long lastReconnect = 0;
 unsigned long lastWiFiAttempt = 0;
 
@@ -171,7 +204,6 @@ bool previousSensorError = false;
 // ==================================================
 
 unsigned long lastBuzzerToggle = 0;
-
 bool smokeBuzzerMode = false;
 
 // ==================================================
@@ -218,13 +250,11 @@ void selectChannel(uint8_t channel) {
 int readMux(uint8_t channel) {
     selectChannel(channel);
 
-    // Allow signal to settle
     delayMicroseconds(500);
 
     // Discard first reading
     analogRead(MUX_SIG);
 
-    // Average multiple readings
     const int samples = 5;
     long total = 0;
 
@@ -237,7 +267,66 @@ int readMux(uint8_t channel) {
 }
 
 // ==================================================
-// 16. WIFI CONNECTION
+// 16. BATTERY MONITORING
+// ==================================================
+
+float readBatteryVoltage() {
+    int raw = readMux(CHANNEL_BATTERY);
+
+    float correctedADC = max(0, raw - ADC_OFFSET);
+
+    float voltageA0 =
+        (correctedADC / ADC_MAX) * ADC_REFERENCE;
+
+    float voltage =
+        voltageA0 *
+        ((BATTERY_R1 + BATTERY_R2) / BATTERY_R2);
+
+    return voltage;
+}
+
+int getBatteryPercentage(float voltage) {
+    if (voltage <= batteryLevels[0][0]) {
+        return 0;
+    }
+
+    if (voltage >= batteryLevels[batteryLevelCount - 1][0]) {
+        return 100;
+    }
+
+    for (int i = 0; i < batteryLevelCount - 1; i++) {
+        float lowerVoltage = batteryLevels[i][0];
+        float upperVoltage = batteryLevels[i + 1][0];
+
+        if (
+            voltage >= lowerVoltage &&
+            voltage <= upperVoltage
+        ) {
+            float lowerPercent = batteryLevels[i][1];
+            float upperPercent = batteryLevels[i + 1][1];
+
+            float percentage =
+                lowerPercent +
+                (voltage - lowerVoltage) *
+                (upperPercent - lowerPercent) /
+                (upperVoltage - lowerVoltage);
+
+            return round(percentage);
+        }
+    }
+
+    return 0;
+}
+
+void readBattery() {
+    batteryVoltage = readBatteryVoltage();
+
+    batteryPercentage =
+        getBatteryPercentage(batteryVoltage);
+}
+
+// ==================================================
+// 17. WIFI CONNECTION
 // ==================================================
 
 void setupWiFi() {
@@ -301,7 +390,7 @@ void handleWiFi() {
 }
 
 // ==================================================
-// 17. ACTUATORS
+// 18. ACTUATORS
 // ==================================================
 
 void setPump(bool state) {
@@ -321,7 +410,7 @@ void setPump(bool state) {
 }
 
 // ==================================================
-// 18. AUTOMATIC PUMP CONTROLLER
+// 19. AUTOMATIC PUMP CONTROLLER
 // ==================================================
 
 void updatePumpController() {
@@ -361,17 +450,13 @@ void updatePumpController() {
 }
 
 // ==================================================
-// 19. BUZZER OUTPUT
+// 20. BUZZER OUTPUT
 // ==================================================
 
 void setBuzzerOutput(bool state) {
-    // Avoid unnecessary GPIO writes.
-
     if (buzzerOutputState == state) {
         return;
     }
-
-    // Update physical output state only.
 
     buzzerOutputState = state;
 
@@ -382,40 +467,26 @@ void setBuzzerOutput(bool state) {
 }
 
 // ==================================================
-// 20. BUZZER CONTROLLER
+// 21. BUZZER CONTROLLER
 // ==================================================
 
 void updateBuzzer() {
     unsigned long now = millis();
 
-    // ==============================================
     // PRIORITY 1: FLAME DETECTED
-    // Buzzer continuously ON
-    // ==============================================
 
     if (flameDetected) {
-        // Logical alarm remains TRUE.
-
         buzzerState = true;
-
         smokeBuzzerMode = false;
-
-        // Physical buzzer continuously ON.
 
         setBuzzerOutput(true);
 
         return;
     }
 
-    // ==============================================
     // PRIORITY 2: SMOKE DETECTED
-    // Buzzer blinking
-    // ==============================================
 
     if (smokeDetected) {
-        // Logical alarm remains TRUE
-        // even when physical buzzer is OFF.
-
         buzzerState = true;
 
         if (!smokeBuzzerMode) {
@@ -427,8 +498,6 @@ void updateBuzzer() {
 
             return;
         }
-
-        // Toggle physical buzzer output.
 
         if (
             now - lastBuzzerToggle >=
@@ -442,27 +511,22 @@ void updateBuzzer() {
         return;
     }
 
-    // ==============================================
     // NORMAL: NO ALARM
-    // ==============================================
 
     buzzerState = false;
-
     smokeBuzzerMode = false;
 
     setBuzzerOutput(false);
 }
 
 // ==================================================
-// 21. SENSOR READING
+// 22. SENSOR READING
 // ==================================================
 
 void readSensors() {
     sensors_event_t event;
 
-    // ==============================================
     // DHT11 TEMPERATURE
-    // ==============================================
 
     dht.temperature().getEvent(&event);
 
@@ -476,9 +540,7 @@ void readSensors() {
         temperature = event.temperature;
     }
 
-    // ==============================================
     // DHT11 HUMIDITY
-    // ==============================================
 
     dht.humidity().getEvent(&event);
 
@@ -492,27 +554,23 @@ void readSensors() {
         humidity = event.relative_humidity;
     }
 
-    // ==============================================
     // MQ-2 THROUGH CD4051 CHANNEL 0
-    // ==============================================
 
     mq2Value = readMux(CHANNEL_MQ2);
 
-    // ==============================================
     // FLAME THROUGH CD4051 CHANNEL 1
-    // ==============================================
 
     flameValue = readMux(CHANNEL_FLAME);
 
-    // ==============================================
     // SOIL MOISTURE THROUGH CD4051 CHANNEL 2
-    // ==============================================
 
     soilValue = readMux(CHANNEL_SOIL);
 
-    // ==============================================
+    // BATTERY THROUGH CD4051 CHANNEL 3
+
+    readBattery();
+
     // FLAME DETECTION
-    // ==============================================
 
 #if FLAME_ACTIVE_BELOW
     flameDetected = flameValue <= FLAME_THRESHOLD;
@@ -520,15 +578,11 @@ void readSensors() {
     flameDetected = flameValue >= FLAME_THRESHOLD;
 #endif
 
-    // ==============================================
     // SMOKE DETECTION
-    // ==============================================
 
     smokeDetected = mq2Value >= MQ2_THRESHOLD;
 
-    // ==============================================
     // SERIAL OUTPUT
-    // ==============================================
 
     Serial.println();
     Serial.println("========== SENSOR DATA ==========");
@@ -568,11 +622,19 @@ void readSensors() {
     Serial.print("[SOIL] ADC: ");
     Serial.println(soilValue);
 
+    Serial.print("[BATTERY] Voltage: ");
+    Serial.print(batteryVoltage, 3);
+    Serial.println(" V");
+
+    Serial.print("[BATTERY] Percentage: ");
+    Serial.print(batteryPercentage);
+    Serial.println(" %");
+
     Serial.println("=================================");
 }
 
 // ==================================================
-// 22. EVENT PUBLISHER
+// 23. EVENT PUBLISHER
 // ==================================================
 
 void publishEvent(
@@ -622,7 +684,7 @@ void publishEvent(
 }
 
 // ==================================================
-// 23. EVENT DETECTION
+// 24. EVENT DETECTION
 // ==================================================
 
 void detectEvents() {
@@ -687,12 +749,12 @@ void detectEvents() {
 }
 
 // ==================================================
-// 24. ENVIRONMENT TELEMETRY
+// 25. ENVIRONMENT TELEMETRY
 // ==================================================
 
-void publishEnvironment() {
+bool publishEnvironment() {
     if (!mqtt.connected()) {
-        return;
+        return false;
     }
 
     StaticJsonDocument<384> doc;
@@ -709,8 +771,6 @@ void publishEnvironment() {
     if (!isnan(humidity)) {
         sensors["humidity"] = humidity;
     }
-
-    // SOIL MOISTURE BELONGS TO ENVIRONMENT
 
     sensors["soil_moisture"] = soilValue;
 
@@ -736,15 +796,17 @@ void publishEnvironment() {
     Serial.println(environmentTopic);
 
     Serial.println(buffer);
+
+    return success;
 }
 
 // ==================================================
-// 25. FIRE TELEMETRY
+// 26. FIRE TELEMETRY
 // ==================================================
 
-void publishFireTelemetry() {
+bool publishFireTelemetry() {
     if (!mqtt.connected()) {
-        return;
+        return false;
     }
 
     StaticJsonDocument<512> doc;
@@ -762,9 +824,6 @@ void publishFireTelemetry() {
         doc.createNestedObject("actuators");
 
     actuators["pump"] = pumpState;
-
-    // Logical alarm state, NOT physical GPIO state.
-
     actuators["buzzer"] = buzzerState;
 
     String timestamp = getTimestamp();
@@ -789,10 +848,62 @@ void publishFireTelemetry() {
     Serial.println(fireTopic);
 
     Serial.println(buffer);
+
+    return success;
 }
 
 // ==================================================
-// 26. COMMAND ACKNOWLEDGMENT
+// 27. DEVICE TELEMETRY
+// ==================================================
+
+bool publishDeviceTelemetry() {
+    if (!mqtt.connected()) {
+        return false;
+    }
+
+    StaticJsonDocument<384> doc;
+
+    doc["device_id"] = DEVICE_ID;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+
+    JsonObject wifi = doc.createNestedObject("wifi");
+    wifi["rssi"] = WiFi.RSSI();
+
+    // BATTERY TELEMETRY
+
+    JsonObject battery = doc.createNestedObject("battery");
+
+    battery["voltage"] = batteryVoltage;
+    battery["percentage"] = batteryPercentage;
+
+    String timestamp = getTimestamp();
+
+    if (timestamp.length() > 0) {
+        doc["timestamp"] = timestamp;
+    }
+
+    char buffer[384];
+
+    serializeJson(doc, buffer);
+
+    bool success = mqtt.publish(
+        deviceTopic.c_str(),
+        buffer
+    );
+
+    Serial.print("[MQTT] DEVICE TELEMETRY ");
+    Serial.println(success ? "PUBLISHED" : "FAILED");
+
+    Serial.print("[MQTT] Topic: ");
+    Serial.println(deviceTopic);
+
+    Serial.println(buffer);
+
+    return success;
+}
+
+// ==================================================
+// 28. COMMAND ACKNOWLEDGMENT
 // ==================================================
 
 void publishAck(
@@ -833,7 +944,51 @@ void publishAck(
 }
 
 // ==================================================
-// 27. MQTT COMMAND HANDLER
+// 29. GET ALL TELEMETRY
+// ==================================================
+
+bool publishAllTelemetry() {
+    if (!mqtt.connected()) {
+        Serial.println(
+            "[MQTT] Cannot refresh telemetry: disconnected"
+        );
+
+        return false;
+    }
+
+    Serial.println();
+    Serial.println(
+        "[MQTT] GET_ALL_TELEMETRY: refreshing all data..."
+    );
+
+    // Read fresh sensor values before publishing.
+    readSensors();
+
+    // Update event and actuator states.
+    detectEvents();
+    updatePumpController();
+    updateBuzzer();
+
+    // Publish all three telemetry streams.
+    bool environmentOk = publishEnvironment();
+    bool fireOk = publishFireTelemetry();
+    bool deviceOk = publishDeviceTelemetry();
+
+    bool allPublished =
+        environmentOk &&
+        fireOk &&
+        deviceOk;
+
+    Serial.print("[MQTT] GET_ALL_TELEMETRY result: ");
+    Serial.println(
+        allPublished ? "SUCCESS" : "PARTIAL/FAILED"
+    );
+
+    return allPublished;
+}
+
+// ==================================================
+// 30. MQTT COMMAND HANDLER
 // ==================================================
 
 void mqttCallback(
@@ -875,6 +1030,28 @@ void mqttCallback(
         Serial.println("[MQTT] Missing command_id");
         return;
     }
+
+    // ==============================================
+    // GET ALL TELEMETRY
+    // ==============================================
+
+    if (action == "GET_ALL_TELEMETRY") {
+        bool success = publishAllTelemetry();
+
+        publishAck(
+            commandId,
+            success ? "success" : "failed",
+            success
+                ? "All telemetry published"
+                : "One or more telemetry messages failed"
+        );
+
+        return;
+    }
+
+    // ==============================================
+    // SET PUMP
+    // ==============================================
 
     if (action == "SET_PUMP") {
         JsonObject data = doc["payload"];
@@ -944,6 +1121,10 @@ void mqttCallback(
         return;
     }
 
+    // ==============================================
+    // UNKNOWN COMMAND
+    // ==============================================
+
     publishAck(
         commandId,
         "failed",
@@ -952,7 +1133,7 @@ void mqttCallback(
 }
 
 // ==================================================
-// 28. MQTT CONNECTION
+// 31. MQTT CONNECTION
 // ==================================================
 
 void connectMQTT() {
@@ -1021,7 +1202,7 @@ void connectMQTT() {
 }
 
 // ==================================================
-// 29. PUMP AUTO-OFF
+// 32. PUMP AUTO-OFF
 // ==================================================
 
 void handlePumpTimer() {
@@ -1039,7 +1220,7 @@ void handlePumpTimer() {
 }
 
 // ==================================================
-// 30. SETUP
+// 33. SETUP
 // ==================================================
 
 void setup() {
@@ -1055,9 +1236,7 @@ void setup() {
     Serial.print("[DEVICE] ID: ");
     Serial.println(DEVICE_ID);
 
-    // ==============================================
     // MULTIPLEXER GPIO CONFIGURATION
-    // ==============================================
 
     pinMode(MUX_S0, OUTPUT);
     pinMode(MUX_S1, OUTPUT);
@@ -1069,9 +1248,7 @@ void setup() {
     digitalWrite(MUX_S1, LOW);
     digitalWrite(MUX_S2, LOW);
 
-    // ==============================================
     // ACTUATOR GPIO CONFIGURATION
-    // ==============================================
 
     pinMode(RELAY_PIN, OUTPUT);
     pinMode(BUZZER_PIN, OUTPUT);
@@ -1081,9 +1258,7 @@ void setup() {
     digitalWrite(RELAY_PIN, RELAY_OFF);
     digitalWrite(BUZZER_PIN, LOW);
 
-    // ==============================================
     // DHT11 INITIALIZATION
-    // ==============================================
 
     Serial.println("[DHT11] Initializing...");
 
@@ -1103,25 +1278,19 @@ void setup() {
 
     Serial.println("[DHT11] Initialized!");
 
-    // ==============================================
     // MULTIPLEXER INITIALIZATION
-    // ==============================================
 
     Serial.println("[MUX] CD4051 initialized");
-
     Serial.println("[MUX] Channel 0: MQ2");
     Serial.println("[MUX] Channel 1: FLAME");
     Serial.println("[MUX] Channel 2: SOIL");
+    Serial.println("[MUX] Channel 3: BATTERY");
 
-    // ==============================================
     // WIFI
-    // ==============================================
 
     setupWiFi();
 
-    // ==============================================
     // MQTT
-    // ==============================================
 
     mqtt.setServer(MQTT_HOST, MQTT_PORT);
     mqtt.setCallback(mqttCallback);
@@ -1130,9 +1299,7 @@ void setup() {
 
     connectMQTT();
 
-    // ==============================================
     // FORCE INITIAL SENSOR READING AND TELEMETRY
-    // ==============================================
 
     lastSensorRead = millis() - SENSOR_INTERVAL;
 
@@ -1141,6 +1308,9 @@ void setup() {
     lastEnvironmentPublish =
         millis() - ENVIRONMENT_INTERVAL;
 
+    lastDevicePublish =
+        millis() - DEVICE_INTERVAL;
+
     Serial.println();
     Serial.println("================================");
     Serial.println("   FREE FLAME FOREST READY!");
@@ -1148,19 +1318,15 @@ void setup() {
 }
 
 // ==================================================
-// 31. MAIN LOOP
+// 34. MAIN LOOP
 // ==================================================
 
 void loop() {
-    // ==============================================
     // WIFI
-    // ==============================================
 
     handleWiFi();
 
-    // ==============================================
     // MQTT
-    // ==============================================
 
     if (WiFi.status() == WL_CONNECTED) {
         if (!mqtt.connected()) {
@@ -1177,23 +1343,17 @@ void loop() {
         }
     }
 
-    // ==============================================
     // PUMP MANUAL AUTO-OFF TIMER
-    // ==============================================
 
     handlePumpTimer();
 
-    // ==============================================
     // BUZZER CONTROLLER
-    // ==============================================
 
     updateBuzzer();
 
     unsigned long now = millis();
 
-    // ==============================================
     // SENSOR READING EVERY 2 SECONDS
-    // ==============================================
 
     if (
         now - lastSensorRead >=
@@ -1205,15 +1365,10 @@ void loop() {
 
         detectEvents();
 
-        // AUTOMATIC PUMP CONTROL
-
         updatePumpController();
     }
 
-    // ==============================================
-    // ENVIRONMENT TELEMETRY EVERY 15 MINUTES
-    // Temperature + Humidity + Soil Moisture
-    // ==============================================
+    // ENVIRONMENT TELEMETRY EVERY 5 MINUTES
 
     if (
         now - lastEnvironmentPublish >=
@@ -1224,10 +1379,7 @@ void loop() {
         publishEnvironment();
     }
 
-    // ==============================================
     // FIRE TELEMETRY EVERY 5 SECONDS
-    // Flame + MQ2 + Actuators
-    // ==============================================
 
     if (
         now - lastFirePublish >=
@@ -1236,5 +1388,16 @@ void loop() {
         lastFirePublish = now;
 
         publishFireTelemetry();
+    }
+
+    // DEVICE TELEMETRY EVERY 5 MINUTES
+
+    if (
+        now - lastDevicePublish >=
+        DEVICE_INTERVAL
+    ) {
+        lastDevicePublish = now;
+
+        publishDeviceTelemetry();
     }
 }
